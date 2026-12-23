@@ -1,0 +1,26 @@
+{
+ "codes": [
+  {
+   "id": "acilis",
+   "hashes": [
+    "3fa196d32835697e0877cfaad22206493ac9dd95122c38ce58078ed889d4a771",
+    "20b9d29174cb7d02e9b30aacd9e2969b1edb42c9939079183c97b82f9d0e30bd"
+   ],
+   "cash": 2000,
+   "trust": 3,
+   "items": [
+    {
+     "key": "screen_t1_original",
+     "value": 1
+    },
+    {
+     "key": "battery_t1_original",
+     "value": 1
+    }
+   ],
+   "fromUtc": 0,
+   "untilUtc": 0,
+   "off": false
+  }
+ ]
+}
