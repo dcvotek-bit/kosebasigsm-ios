@@ -1,0 +1,2 @@
+Data/resources.assets
+Frameworks/UnityRuntime.framework/UnityRuntime

@@ -1,0 +1,215 @@
+# iPhone sürümü: Unity'nin Windows'ta oluşturduğu Xcode projesini GitHub'ın ücretsiz Mac makinesinde derler,
+# imzalar ve TestFlight'a (App Store Connect) yükler. Mac ya da ücretli bulut derleme gerekmez.
+#
+# Nasıl tetiklenir: Tools/ios-gonder.ps1 Xcode projesini herkese açık derleme deposunun (kosebasigsm-ios) "ios-build" dalına gönderir.
+# Gerekli depo sırları (Settings → Secrets and variables → Actions):
+#   ASC_KEY_ID      App Store Connect API anahtar kimliği (ör. ABC123DEFG)
+#   ASC_ISSUER_ID   Issuer ID (UUID)
+#   ASC_KEY_P8      İndirilen AuthKey_XXXX.p8 dosyasının içeriği (BEGIN/END satırları dahil)
+#   APPLE_TEAM_ID   Apple Developer ekip kimliği (10 karakter)
+# Ücretsiz kota: özel depoda ayda 2000 dakika; Mac dakikaları 10 kat sayılır (≈200 Mac dakikası, ayda 8-10 derleme).
+
+name: iOS → TestFlight
+
+on:
+  push:
+    branches: [ios-build]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # yalnız sonuç özetini ios-sonuc dalına yazmak için
+
+jobs:
+  testflight:
+    runs-on: macos-26-intel   # arm64 (macos-26) kuyruğu 23.12.2026 gecesi iki kez makine bulamadı; Intel de ücretsiz, Xcode 26 aynı
+    timeout-minutes: 240
+    env:
+      KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parçaları birleştir, çalıştırma izinleri
+        working-directory: ios
+        run: |
+          if [ -f _split.txt ]; then
+            while IFS= read -r f || [ -n "$f" ]; do
+              f="${f%$'\r'}"; [ -z "$f" ] && continue
+              cat "$f".part* > "$f" && rm -f "$f".part*
+              echo "Birleştirildi: $f ($(du -h "$f" | cut -f1))"
+            done < _split.txt
+          fi
+          chmod +x *.sh 2>/dev/null || true
+          chmod -R +x Il2CppOutputProject/IL2CPP/build 2>/dev/null || true
+          chmod +x usymtool usymtoolarm64 2>/dev/null || true   # Unity 6.6 sembol aracı (Process symbols adımı)
+
+      - name: Xcode
+        run: xcodebuild -version
+
+      - name: API anahtarı
+        env:
+          KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          mkdir -p "$HOME/private_keys"
+          printf '%s\n' "$KEY_P8" > "$HOME/private_keys/AuthKey_${KEY_ID}.p8"
+          echo "KEY_PATH=$HOME/private_keys/AuthKey_${KEY_ID}.p8" >> "$GITHUB_ENV"
+
+      - name: Derleme numarası (her yükleme farklı olmalı)
+        working-directory: ios
+        run: |
+          BUILD=$((100 + ${{ github.run_number }}))
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" Info.plist
+          echo "Derleme numarası: $BUILD"
+
+      - name: CocoaPods önbelleği
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios/Pods
+            ~/Library/Caches/CocoaPods
+          key: pods-${{ hashFiles('ios/Podfile') }}
+
+      - name: CocoaPods (varsa)
+        working-directory: ios
+        run: |
+          if [ -f Podfile ]; then
+            command -v pod >/dev/null || sudo gem install cocoapods -N
+            pod --version
+            set -o pipefail; { pod install || pod install --repo-update; } 2>&1 | tee "$RUNNER_TEMP/pod.log"
+          fi
+
+      # Derleme önbelleği: Unity her seferinde C++ kodunu yeniden üretir ama değişmeyen dosyalar aynıdır;
+      # ccache bunların derlenmiş hâlini saklar, sonraki derlemelerde yalnızca değişenler derlenir.
+      - name: Derleme önbelleği (ccache)
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
+      # Intel Mac'te Homebrew ccache'i kaynaktan derliyor (23.12.2026: 2 saatte bitmedi) → orada önbelleksiz derlenir.
+      - name: ccache kur
+        timeout-minutes: 10
+        run: |
+          if ! command -v ccache >/dev/null && [ "$(uname -m)" = arm64 ]; then brew install ccache > /dev/null || true; fi
+          CC_ONEK=""; if command -v ccache >/dev/null; then CC_ONEK="ccache "; fi
+          echo "ccache: ${CC_ONEK:-yok, önbelleksiz derlenecek}"
+          mkdir -p "$HOME/ccbin"
+          for t in clang clang++; do
+            printf '#!/bin/sh\nexec %s"%s" "$@"\n' "$CC_ONEK" "$(xcrun -f $t)" > "$HOME/ccbin/$t"
+            chmod +x "$HOME/ccbin/$t"
+          done
+          {
+            echo "CCACHE_DIR=$HOME/.ccache"
+            echo "CCACHE_MAXSIZE=3G"
+            echo "CCACHE_DEPEND=true"
+            echo "CCACHE_FILECLONE=true"
+            echo "CCACHE_SLOPPINESS=clang_index_store,file_stat_matches,include_file_ctime,include_file_mtime,ivfsoverlay,pch_defines,modules,system_headers,time_macros"
+          } >> "$GITHUB_ENV"
+          [ -z "$CC_ONEK" ] || ccache -z
+
+      # Arşiv imzasız alınır (geliştirme imzası kayıtlı iPhone ister); App Store dağıtım imzası
+      # bir sonraki adımda API anahtarıyla Apple'dan alınıp atılır.
+      - name: Arşivle
+        working-directory: ios
+        run: |
+          set -o pipefail
+          if [ -d Unity-iPhone.xcworkspace ]; then SRC=(-workspace Unity-iPhone.xcworkspace); else SRC=(-project Unity-iPhone.xcodeproj); fi
+          if ! xcodebuild "${SRC[@]}" -scheme Unity-iPhone -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/KoseBasi.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CC="$HOME/ccbin/clang" CXX="$HOME/ccbin/clang++" LD="$(xcrun -f clang)" LDPLUSPLUS="$(xcrun -f clang++)" \
+            COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf-with-dsym ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            archive > "$RUNNER_TEMP/archive.log" 2>&1; then
+            echo "::group::Son 120 satır"; tail -n 120 "$RUNNER_TEMP/archive.log"; echo "::endgroup::"
+            echo "===== HATALAR ====="
+            grep -E "error:|error -|\*\* ARCHIVE FAILED|Signing|provisioning|No profiles|Code Signing" "$RUNNER_TEMP/archive.log" | sort -u | head -n 60
+            echo "===== BAĞLAYICI ====="
+            grep -E -A3 "Undefined symbol|ld: |referenced from|duplicate symbol|framework not found|library not found" "$RUNNER_TEMP/archive.log" | cut -c1-400 | head -n 80
+            exit 1
+          fi
+          tail -n 20 "$RUNNER_TEMP/archive.log"
+          if command -v ccache >/dev/null; then echo "===== ccache ====="; ccache -s; fi
+
+      # Depo herkese açık: sakladığımız kayıtta hesap kimlikleri görünmesin
+      - name: Kayıttaki kimlikleri gizle
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/archive.log" ] || exit 0
+          sed -i '' -e "s/$KEY_ID/***/g" -e "s/$ISSUER_ID/***/g" -e "s/$TEAM_ID/***/g" "$RUNNER_TEMP/archive.log"
+
+      - name: Derleme kaydını sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-log
+          path: ${{ runner.temp }}/archive.log
+          retention-days: 3
+
+      # İmzasız arşivde yetenekler düşer: dışa aktarım izinleri uygulamanın imzasından okur, bu yüzden geçici imzayla yazılır.
+      - name: Game Center iznini yaz
+        run: |
+          APP=$(ls -d "$RUNNER_TEMP"/KoseBasi.xcarchive/Products/Applications/*.app | head -n 1)
+          ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          cat > "$RUNNER_TEMP/izinler.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>application-identifier</key><string>${TEAM_ID}.${ID}</string>
+            <key>com.apple.developer.team-identifier</key><string>${TEAM_ID}</string>
+            <key>com.apple.developer.game-center</key><true/>
+          </dict></plist>
+          EOF
+          for f in "$APP"/Frameworks/*; do [ -e "$f" ] && codesign -f -s - "$f"; done
+          codesign -f -s - --entitlements "$RUNNER_TEMP/izinler.plist" --generate-entitlement-der "$APP"
+          codesign -d --entitlements - "$APP" 2>/dev/null | grep -q game-center && echo "Game Center izni yazıldı"
+
+      # Çökme kaydındaki adresler işlev adına çevrilsin (Crashlytics). Olmazsa derleme durmaz.
+      - name: Çökme sembollerini gönder
+        if: ${{ hashFiles('ios/_yalniz_derle.txt') == '' }}
+        continue-on-error: true
+        working-directory: ios
+        run: |
+          UP=$(find Pods -name upload-symbols -type f | head -n 1); [ -n "$UP" ] && [ -f GoogleService-Info.plist ] || exit 0
+          chmod +x "$UP"; "$UP" -gsp GoogleService-Info.plist -p ios "$RUNNER_TEMP/KoseBasi.xcarchive/dSYMs" | tail -n 5
+
+      # ios-gonder.ps1 -YalnizDerle bu işaret dosyasını koyar: derleme denenir, TestFlight'a yüklenmez.
+      - name: App Store Connect'e yükle
+        if: ${{ hashFiles('ios/_yalniz_derle.txt') == '' }}
+        run: |
+          set -o pipefail
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><false/>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/KoseBasi.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" 2>&1 | tee "$RUNNER_TEMP/export.log"
+          echo "Yüklendi: birkaç dakika içinde App Store Connect → TestFlight'ta görünür."
+
+      # Actions sayfası açılmadan okunabilsin: kısa özet, kimlikler gizlenmiş → ios-sonuc dalı
+      - name: Sonucu ios-sonuc dalına yaz
+        if: always()
+        run: |
+          D="$RUNNER_TEMP/sonuc"; mkdir -p "$D"; cd "$D"
+          {
+            echo "sonuç: ${{ job.status }}  derleme: $((100 + ${{ github.run_number }}))  kaynak: ${{ github.sha }}"
+            echo "== pod"; tail -n 25 "$RUNNER_TEMP/pod.log" 2>/dev/null
+            echo "== arşiv"; grep -E "error:|error -|fatal|ARCHIVE|Undefined symbol|ld: |duplicate symbol|framework not found" "$RUNNER_TEMP/archive.log" 2>/dev/null | sort -u | cut -c1-500 | head -n 60
+            echo "== gönderim"; grep -iE "error|warning|succe|upload" "$RUNNER_TEMP/export.log" 2>/dev/null | cut -c1-500 | tail -n 30
+          } | sed -e "s/$KEY_ID/***/g" -e "s/$ISSUER_ID/***/g" -e "s/$TEAM_ID/***/g" > sonuc.txt
+          git init -q -b ios-sonuc; git config user.name ci; git config user.email ci@users.noreply.github.com
+          git add sonuc.txt; git commit -qm sonuc
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' '${{ github.token }}' | base64)" push -qf "https://github.com/${{ github.repository }}.git" ios-sonuc
